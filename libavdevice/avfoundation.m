@@ -26,6 +26,9 @@
  */
 
 #import <AVFoundation/AVFoundation.h>
+#if !TARGET_OS_IPHONE
+#import <CoreMediaIO/CMIOHardware.h>
+#endif
 #include <pthread.h>
 
 #include "libavutil/channel_layout.h"
@@ -106,6 +109,7 @@ typedef struct
     int             video_is_screen;
 
     int             list_devices;
+    int             capture_ios_screen;
     int             video_device_index;
     int             video_stream_index;
     int             audio_device_index;
@@ -835,6 +839,42 @@ static NSArray* getDevicesWithMediaType(AVMediaType mediaType) {
 #endif
 }
 
+#if !TARGET_OS_IPHONE
+/**
+ * Let this process see USB connected iOS screens and wait for them to show up.
+ * They are published asynchronously, only while the run loop is serviced.
+ */
+static void avf_enable_ios_screen(AVFormatContext *s)
+{
+    AVFContext *ctx = (AVFContext*)s->priv_data;
+    CMIOObjectPropertyAddress address = {
+        kCMIOHardwarePropertyAllowScreenCaptureDevices,
+        kCMIOObjectPropertyScopeGlobal,
+        0 /* main element */
+    };
+    UInt32 allow = 1;
+    int64_t deadline;
+
+    if (CMIOObjectSetPropertyData(kCMIOObjectSystemObject, &address, 0, NULL, sizeof(allow), &allow) != 0) {
+        av_log(s, AV_LOG_WARNING, "Could not allow iOS screen capture devices\n");
+        return;
+    }
+
+    deadline = av_gettime_relative() + 10 * 1000000;
+    while (av_gettime_relative() < deadline) {
+        for (AVCaptureDevice *device in getDevicesWithMediaType(AVMediaTypeMuxed)) {
+            // shortcut: listing stops at the first iOS screen, so a second one can be missed; wait longer if listing must be complete
+            if (ctx->list_devices ||
+                strstr(s->url, [[device uniqueID] UTF8String]) ||
+                strstr(s->url, [[device localizedName] UTF8String]))
+                return;
+        }
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    }
+    av_log(s, AV_LOG_WARNING, "No matching iOS screen capture device appeared within 10s\n");
+}
+#endif
+
 static int avf_read_header(AVFormatContext *s)
 {
     int ret = 0;
@@ -845,6 +885,11 @@ static int avf_read_header(AVFormatContext *s)
     AVCaptureDevice *audio_device = nil;
 
     av_log(ctx, AV_LOG_INFO, "libavdevice modified by HBsmith, Inc. (n7.1.1-hbsmith)\n");
+
+#if !TARGET_OS_IPHONE
+    if (ctx->capture_ios_screen)
+        avf_enable_ios_screen(s);
+#endif
 
     // Find capture device
     NSArray *devices       = getDevicesWithMediaType(AVMediaTypeVideo);
@@ -1317,6 +1362,7 @@ static int avf_close(AVFormatContext *s)
 }
 
 static const AVOption options[] = {
+    { "capture_ios_screen", "capture the screen of USB connected iOS devices", offsetof(AVFContext, capture_ios_screen), AV_OPT_TYPE_BOOL, {.i64=0}, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
     { "list_devices", "list available devices", offsetof(AVFContext, list_devices), AV_OPT_TYPE_BOOL, {.i64=0}, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
     { "video_device_index", "select video device by index for devices with same name (starts at 0)", offsetof(AVFContext, video_device_index), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, AV_OPT_FLAG_DECODING_PARAM },
     { "audio_device_index", "select audio device by index for devices with same name (starts at 0)", offsetof(AVFContext, audio_device_index), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, AV_OPT_FLAG_DECODING_PARAM },

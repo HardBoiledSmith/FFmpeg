@@ -26,9 +26,13 @@
  */
 
 #import <AVFoundation/AVFoundation.h>
+#if !TARGET_OS_IPHONE
+#import <CoreMediaIO/CMIOHardware.h>
+#endif
 #include <pthread.h>
 
 #include "libavutil/channel_layout.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
@@ -92,11 +96,14 @@ typedef struct
     int             frames_captured;
     int             audio_frames_captured;
     pthread_mutex_t frame_lock;
+    pthread_cond_t  frame_wait_cond;
+    int             is_stopping;
     id              avf_delegate;
     id              avf_audio_delegate;
 
     AVRational      framerate;
     int             width, height;
+    int             frame_width, frame_height; // size of the last captured frame
 
     int             capture_cursor;
     int             capture_mouse_clicks;
@@ -106,6 +113,7 @@ typedef struct
     int             video_is_screen;
 
     int             list_devices;
+    int             capture_ios_screen;
     int             video_device_index;
     int             video_stream_index;
     int             audio_device_index;
@@ -150,6 +158,7 @@ static void lock_frames(AVFContext* ctx)
 
 static void unlock_frames(AVFContext* ctx)
 {
+    pthread_cond_broadcast(&ctx->frame_wait_cond);
     pthread_mutex_unlock(&ctx->frame_lock);
 }
 
@@ -213,7 +222,12 @@ static void unlock_frames(AVFContext* ctx)
 
         if (mode != _context->observed_mode) {
             if (mode == AVCaptureDeviceTransportControlsNotPlayingMode) {
+                // Set under the lock and broadcast so a reader blocked in
+                // avf_read_packet() wakes up and returns EOF instead of
+                // hanging once the device stops delivering frames.
+                lock_frames(_context);
                 _context->observed_quit = 1;
+                unlock_frames(_context);
             }
             _context->observed_mode = mode;
         }
@@ -232,8 +246,13 @@ static void unlock_frames(AVFContext* ctx)
 {
     lock_frames(_context);
 
-    if (_context->current_frame != nil) {
-        CFRelease(_context->current_frame);
+    while ((_context->current_frame != nil) && !_context->is_stopping) {
+        pthread_cond_wait(&_context->frame_wait_cond, &_context->frame_lock);
+    }
+
+    if (_context->is_stopping) {
+        unlock_frames(_context);
+        return;
     }
 
     _context->current_frame = (CMSampleBufferRef)CFRetain(videoFrame);
@@ -276,8 +295,13 @@ static void unlock_frames(AVFContext* ctx)
 {
     lock_frames(_context);
 
-    if (_context->current_audio_frame != nil) {
-        CFRelease(_context->current_audio_frame);
+    while ((_context->current_audio_frame != nil) && !_context->is_stopping) {
+        pthread_cond_wait(&_context->frame_wait_cond, &_context->frame_lock);
+    }
+
+    if (_context->is_stopping) {
+        unlock_frames(_context);
+        return;
     }
 
     _context->current_audio_frame = (CMSampleBufferRef)CFRetain(audioFrame);
@@ -291,6 +315,12 @@ static void unlock_frames(AVFContext* ctx)
 
 static void destroy_context(AVFContext* ctx)
 {
+    // Wake any capture callback blocked waiting for the consumer and make it
+    // bail out, so stopRunning() can drain the session without a deadlock.
+    lock_frames(ctx);
+    ctx->is_stopping = 1;
+    unlock_frames(ctx);
+
     [ctx->capture_session stopRunning];
 
     [ctx->capture_session release];
@@ -308,10 +338,17 @@ static void destroy_context(AVFContext* ctx)
     av_freep(&ctx->url);
     av_freep(&ctx->audio_buffer);
 
+    pthread_cond_destroy(&ctx->frame_wait_cond);
     pthread_mutex_destroy(&ctx->frame_lock);
 
     if (ctx->current_frame) {
         CFRelease(ctx->current_frame);
+        ctx->current_frame = nil;
+    }
+
+    if (ctx->current_audio_frame) {
+        CFRelease(ctx->current_audio_frame);
+        ctx->current_audio_frame = nil;
     }
 }
 
@@ -676,6 +713,9 @@ static int get_video_config(AVFormatContext *s)
         stream->codecpar->width      = (int)image_buffer_size.width;
         stream->codecpar->height     = (int)image_buffer_size.height;
         stream->codecpar->format     = ctx->pixel_format;
+
+        ctx->frame_width  = CVPixelBufferGetWidth(image_buffer);
+        ctx->frame_height = CVPixelBufferGetHeight(image_buffer);
     } else {
         stream->codecpar->codec_id   = AV_CODEC_ID_DVVIDEO;
         stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
@@ -835,6 +875,42 @@ static NSArray* getDevicesWithMediaType(AVMediaType mediaType) {
 #endif
 }
 
+#if !TARGET_OS_IPHONE
+/**
+ * Let this process see USB connected iOS screens and wait for them to show up.
+ * They are published asynchronously, only while the run loop is serviced.
+ */
+static void avf_enable_ios_screen(AVFormatContext *s)
+{
+    AVFContext *ctx = (AVFContext*)s->priv_data;
+    CMIOObjectPropertyAddress address = {
+        kCMIOHardwarePropertyAllowScreenCaptureDevices,
+        kCMIOObjectPropertyScopeGlobal,
+        0 /* main element */
+    };
+    UInt32 allow = 1;
+    int64_t deadline;
+
+    if (CMIOObjectSetPropertyData(kCMIOObjectSystemObject, &address, 0, NULL, sizeof(allow), &allow) != 0) {
+        av_log(s, AV_LOG_WARNING, "Could not allow iOS screen capture devices\n");
+        return;
+    }
+
+    deadline = av_gettime_relative() + 10 * 1000000;
+    while (av_gettime_relative() < deadline) {
+        for (AVCaptureDevice *device in getDevicesWithMediaType(AVMediaTypeMuxed)) {
+            // shortcut: listing stops at the first iOS screen, so a second one can be missed; wait longer if listing must be complete
+            if (ctx->list_devices ||
+                strstr(s->url, [[device uniqueID] UTF8String]) ||
+                strstr(s->url, [[device localizedName] UTF8String]))
+                return;
+        }
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    }
+    av_log(s, AV_LOG_WARNING, "No matching iOS screen capture device appeared within 10s\n");
+}
+#endif
+
 static int avf_read_header(AVFormatContext *s)
 {
     int ret = 0;
@@ -846,6 +922,11 @@ static int avf_read_header(AVFormatContext *s)
 
     av_log(ctx, AV_LOG_INFO, "libavdevice modified by HBsmith, Inc. (n7.1.1-hbsmith)\n");
 
+#if !TARGET_OS_IPHONE
+    if (ctx->capture_ios_screen)
+        avf_enable_ios_screen(s);
+#endif
+
     // Find capture device
     NSArray *devices       = getDevicesWithMediaType(AVMediaTypeVideo);
     NSArray *devices_muxed = getDevicesWithMediaType(AVMediaTypeMuxed);
@@ -853,6 +934,8 @@ static int avf_read_header(AVFormatContext *s)
     ctx->num_video_devices = [devices count] + [devices_muxed count];
 
     pthread_mutex_init(&ctx->frame_lock, NULL);
+    pthread_cond_init(&ctx->frame_wait_cond, NULL);
+    ctx->is_stopping = 0;
 
 #if !TARGET_OS_IPHONE && __MAC_OS_X_VERSION_MIN_REQUIRED >= 1070
     CGGetActiveDisplayList(0, NULL, &num_screens);
@@ -1162,10 +1245,10 @@ static int avf_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     AVFContext* ctx = (AVFContext*)s->priv_data;
 
+    lock_frames(ctx);
     do {
         CVImageBufferRef image_buffer;
         CMBlockBufferRef block_buffer;
-        lock_frames(ctx);
 
         if (ctx->current_frame != nil) {
             int status;
@@ -1200,7 +1283,25 @@ static int avf_read_packet(AVFormatContext *s, AVPacket *pkt)
             pkt->flags        |= AV_PKT_FLAG_KEY;
 
             if (image_buffer) {
+                int width  = CVPixelBufferGetWidth(image_buffer);
+                int height = CVPixelBufferGetHeight(image_buffer);
+
                 status = copy_cvpixelbuffer(s, image_buffer, pkt);
+
+                // An iOS screen swaps width and height when the device rotates.
+                // Tell the decoder, or it reads the frame with the old line size.
+                if (status >= 0 && (width != ctx->frame_width || height != ctx->frame_height)) {
+                    uint8_t *side = av_packet_new_side_data(pkt, AV_PKT_DATA_PARAM_CHANGE, 12);
+                    if (!side) {
+                        status = AVERROR(ENOMEM);
+                    } else {
+                        AV_WL32(side,     AV_SIDE_DATA_PARAM_CHANGE_DIMENSIONS);
+                        AV_WL32(side + 4, width);
+                        AV_WL32(side + 8, height);
+                        ctx->frame_width  = width;
+                        ctx->frame_height = height;
+                    }
+                }
             } else {
                 status = 0;
                 OSStatus ret = CMBlockBufferCopyDataBytes(block_buffer, 0, pkt->size, pkt->data);
@@ -1295,16 +1396,21 @@ static int avf_read_packet(AVFormatContext *s, AVPacket *pkt)
             ctx->current_audio_frame = nil;
         } else {
             pkt->data = NULL;
-            unlock_frames(ctx);
             if (ctx->observed_quit) {
+                unlock_frames(ctx);
                 return AVERROR_EOF;
-            } else {
-                return AVERROR(EAGAIN);
             }
+            // No frame available yet: wait until a capture callback delivers
+            // one (or until the device is being torn down).
+            pthread_cond_wait(&ctx->frame_wait_cond, &ctx->frame_lock);
         }
+    } while (!pkt->data && !ctx->is_stopping);
 
+    if (ctx->is_stopping) {
         unlock_frames(ctx);
-    } while (!pkt->data);
+        return AVERROR_EOF;
+    }
+    unlock_frames(ctx);
 
     return 0;
 }
@@ -1317,6 +1423,7 @@ static int avf_close(AVFormatContext *s)
 }
 
 static const AVOption options[] = {
+    { "capture_ios_screen", "capture the screen of USB connected iOS devices", offsetof(AVFContext, capture_ios_screen), AV_OPT_TYPE_BOOL, {.i64=0}, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
     { "list_devices", "list available devices", offsetof(AVFContext, list_devices), AV_OPT_TYPE_BOOL, {.i64=0}, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
     { "video_device_index", "select video device by index for devices with same name (starts at 0)", offsetof(AVFContext, video_device_index), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, AV_OPT_FLAG_DECODING_PARAM },
     { "audio_device_index", "select audio device by index for devices with same name (starts at 0)", offsetof(AVFContext, audio_device_index), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, AV_OPT_FLAG_DECODING_PARAM },

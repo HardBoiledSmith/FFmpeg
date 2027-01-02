@@ -32,6 +32,7 @@
 #include <pthread.h>
 
 #include "libavutil/channel_layout.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
@@ -102,6 +103,7 @@ typedef struct
 
     AVRational      framerate;
     int             width, height;
+    int             frame_width, frame_height; // size of the last captured frame
 
     int             capture_cursor;
     int             capture_mouse_clicks;
@@ -711,6 +713,9 @@ static int get_video_config(AVFormatContext *s)
         stream->codecpar->width      = (int)image_buffer_size.width;
         stream->codecpar->height     = (int)image_buffer_size.height;
         stream->codecpar->format     = ctx->pixel_format;
+
+        ctx->frame_width  = CVPixelBufferGetWidth(image_buffer);
+        ctx->frame_height = CVPixelBufferGetHeight(image_buffer);
     } else {
         stream->codecpar->codec_id   = AV_CODEC_ID_DVVIDEO;
         stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
@@ -1278,7 +1283,25 @@ static int avf_read_packet(AVFormatContext *s, AVPacket *pkt)
             pkt->flags        |= AV_PKT_FLAG_KEY;
 
             if (image_buffer) {
+                int width  = CVPixelBufferGetWidth(image_buffer);
+                int height = CVPixelBufferGetHeight(image_buffer);
+
                 status = copy_cvpixelbuffer(s, image_buffer, pkt);
+
+                // An iOS screen swaps width and height when the device rotates.
+                // Tell the decoder, or it reads the frame with the old line size.
+                if (status >= 0 && (width != ctx->frame_width || height != ctx->frame_height)) {
+                    uint8_t *side = av_packet_new_side_data(pkt, AV_PKT_DATA_PARAM_CHANGE, 12);
+                    if (!side) {
+                        status = AVERROR(ENOMEM);
+                    } else {
+                        AV_WL32(side,     AV_SIDE_DATA_PARAM_CHANGE_DIMENSIONS);
+                        AV_WL32(side + 4, width);
+                        AV_WL32(side + 8, height);
+                        ctx->frame_width  = width;
+                        ctx->frame_height = height;
+                    }
+                }
             } else {
                 status = 0;
                 OSStatus ret = CMBlockBufferCopyDataBytes(block_buffer, 0, pkt->size, pkt->data);
